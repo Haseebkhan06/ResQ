@@ -11,6 +11,7 @@ import {
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
+import { useRouter } from 'expo-router';
 
 // ---------------------------------------------------------------------------
 // RESQ design tokens (matches app-tabs.tsx / existing settings.tsx palette)
@@ -56,6 +57,7 @@ const INITIAL_STATE: SettingsState = {
 };
 
 export default function SettingsScreen() {
+  const router = useRouter();
   const [state, setState] = useState<SettingsState>(INITIAL_STATE);
 
   const toggle = (key: keyof SettingsState) =>
@@ -214,7 +216,7 @@ export default function SettingsScreen() {
           <NavRow
             icon="navigate-outline"
             label="Navigation Preferences"
-            onPress={() => handleNavigate('Navigation Preferences')}
+            onPress={() => router.push('/navigation-preferences')}
             isLast
           />
         </SectionCard>
@@ -253,17 +255,17 @@ export default function SettingsScreen() {
           <NavRow
             icon="shield-checkmark-outline"
             label="Data & Privacy"
-            onPress={() => handleNavigate('Data & Privacy')}
+            onPress={() => router.push('/data-privacy')}
           />
           <NavRow
             icon="pin-outline"
             label="Location Privacy"
-            onPress={() => handleNavigate('Location Privacy')}
+            onPress={() => router.push('/location-privacy')}
           />
           <NavRow
             icon="save-outline"
             label="Stored Offline Data"
-            onPress={() => handleNavigate('Stored Offline Data')}
+            onPress={() => router.push('/stored-offline-data')}
           />
           <TouchableOpacity
             style={[styles.row, styles.rowLast]}
@@ -287,22 +289,22 @@ export default function SettingsScreen() {
           <NavRow
             icon="help-circle-outline"
             label="Help & Support"
-            onPress={() => handleNavigate('Help & Support')}
+            onPress={() => router.push('/help-support')}
           />
           <NavRow
             icon="shield-outline"
             label="Rescuer Safety Guide"
-            onPress={() => handleNavigate('Rescuer Safety Guide')}
+            onPress={() => router.push('/safety-guide')}
           />
           <NavRow
             icon="information-circle-outline"
             label="Emergency Information"
-            onPress={() => handleNavigate('Emergency Information')}
+            onPress={() => router.push('/emergency-information')}
           />
           <NavRow
             icon="document-text-outline"
             label="About RESQ"
-            onPress={() => handleNavigate('About RESQ')}
+            onPress={() => router.push('/about')}
             isLast
           />
         </SectionCard>
