@@ -1,5 +1,5 @@
 {
-  "name": "rescuer-pf",
+  "name": "victim-pf",
   "main": "expo-router/entry",
   "version": "1.0.0",
   "dependencies": {
