@@ -138,6 +138,15 @@ export default function AppTabs() {
           tabBarItemStyle: { display: 'none' },
         }}
       />
+
+      {/* Rescuer request detail page: reachable via router.push, hidden from the bar */}
+      <Tabs.Screen
+        name="request-detail"
+        options={{
+          tabBarButton: () => null,
+          tabBarItemStyle: { display: 'none' },
+        }}
+      />
     </Tabs>
   );
 }
