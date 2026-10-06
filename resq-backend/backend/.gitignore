@@ -1,9 +1,0 @@
-.env
-venv/
-__pycache__/
-*.pyc
-*.db
-uploads/*
-!uploads/.gitkeep
-test_uploads/
-.pytest_cache/
