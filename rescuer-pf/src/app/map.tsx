@@ -1,37 +1,34 @@
-import { useCallback, useRef, useState } from 'react';
-import {
-  View,
-  Text,
-  StyleSheet,
-  TouchableOpacity,
-  Platform,
-  Linking,
-  Alert,
-} from 'react-native';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { View, Text, StyleSheet, TouchableOpacity } from 'react-native';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
-import MapView, { Marker } from 'react-native-maps';
-import type { Region } from 'react-native-maps';
 import { Ionicons } from '@expo/vector-icons';
+import * as Location from 'expo-location';
+
+import { MapPacksSheet } from '@/components/map-packs-sheet';
+import { OfflineMap, type OfflineMapRef } from '@/components/offline-map';
+import { pointInBbox, selectPacks, type Bbox } from '@/lib/offline/catalog';
+import { buildOfflineStyle } from '@/lib/offline/mapStyle';
+import { useOfflinePacks } from '@/lib/offline/offlineMaps';
 
 /**
  * ───────────────────────────────────────────────────────────────────────────
- * RESQ — Rescuer Map Screen
+ * RESQ — Rescuer Map Screen (offline)
  * ───────────────────────────────────────────────────────────────────────────
  * FUTURE DATA FLOW:
  *
  *   VICTIM → GPS → Latitude/Longitude → Emergency Request → BLE / Backend
- *     → RESCUER → Map → Reverse Geocoding (Backend/API) → Human-readable address
+ *     → RESCUER → Map (downloaded offline packs) → Human-readable address
  *
  * The lat/lng coordinates are always the SOURCE OF TRUTH. The address shown
  * on this screen is only a human-readable representation of those
- * coordinates. Reverse geocoding will be wired up later as a backend/API
- * integration — see `resolveAddressFromCoordinates` below for the exact
- * boundary where that will happen.
+ * coordinates (it needs internet; offline the coordinates are shown).
+ *
+ * The map itself is drawn from map packs the rescuer downloads in advance
+ * (see MapPacksSheet). No internet is needed once a pack is installed.
  *
  * Everything under "MOCK DATA" is shaped exactly like the real payload that
  * will eventually arrive from BLE/backend, so swapping it out later should
- * only mean changing where `emergencyRequest` comes from (e.g. a hook like
- * `useActiveEmergencyRequest()`), not how the rest of this screen works.
+ * only mean changing where `emergencyRequest` comes from.
  * ───────────────────────────────────────────────────────────────────────────
  */
 
@@ -67,18 +64,56 @@ const MOCK_EMERGENCY_REQUEST: EmergencyRequest = {
     latitude: 17.385044,
     longitude: 78.486671,
   },
-  address: 'Hyderabad, Telangana, India',
+  address: null, // resolved from the coordinates (see resolveAddressFromCoordinates)
   locationAvailable: true,
 };
 
 // ---- Reverse geocoding boundary --------------------------------------------
-// TODO(backend): Replace the inside of this function with a real
-// reverse-geocoding call (Google Geocoding API, Mapbox, or a backend
-// endpoint that wraps one). The signature stays the same — coordinates in,
-// address out — so the UI never has to change, only this implementation.
-function resolveAddressFromCoordinates(coordinates: VictimCoordinates): string {
-  // MOCK: this stands in for a real reverse-geocoding service response.
-  return MOCK_EMERGENCY_REQUEST.address ?? `${coordinates.latitude}, ${coordinates.longitude}`;
+// Coordinates stay the source of truth. This asks the device's geocoder for a
+// readable address (it needs internet). Offline it returns null and the screen
+// simply shows the coordinates. Swap the inside for a backend call later.
+async function resolveAddressFromCoordinates(c: VictimCoordinates): Promise<string | null> {
+  try {
+    const [a] = await Location.reverseGeocodeAsync(c);
+    if (!a) return null;
+    const parts = [a.name, a.street, a.district, a.city, a.region, a.country].filter(Boolean) as string[];
+    return Array.from(new Set(parts)).join(', ') || null;
+  } catch {
+    return null;
+  }
+}
+
+// ---- Tracking helpers (work fully offline) ---------------------------------
+const toRad = (d: number) => (d * Math.PI) / 180;
+
+function distanceMeters(a: VictimCoordinates, b: VictimCoordinates): number {
+  const R = 6371000;
+  const dLat = toRad(b.latitude - a.latitude);
+  const dLon = toRad(b.longitude - a.longitude);
+  const h =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(toRad(a.latitude)) * Math.cos(toRad(b.latitude)) * Math.sin(dLon / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(h));
+}
+
+function formatDistance(m: number): string {
+  return m < 1000 ? `${Math.round(m)} m` : `${(m / 1000).toFixed(1)} km`;
+}
+
+// Direction from the rescuer to the victim (N, NE, E, ...).
+function bearingLabel(from: VictimCoordinates, to: VictimCoordinates): string {
+  const y = Math.sin(toRad(to.longitude - from.longitude)) * Math.cos(toRad(to.latitude));
+  const x =
+    Math.cos(toRad(from.latitude)) * Math.sin(toRad(to.latitude)) -
+    Math.sin(toRad(from.latitude)) * Math.cos(toRad(to.latitude)) * Math.cos(toRad(to.longitude - from.longitude));
+  const deg = ((Math.atan2(y, x) * 180) / Math.PI + 360) % 360;
+  return ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'][Math.round(deg / 45) % 8];
+}
+
+// Rough straight-line estimate at ~30 km/h. This is not road routing.
+function formatEta(m: number): string {
+  const min = Math.max(1, Math.round(m / 500));
+  return `~${min} min`;
 }
 
 const PRIORITY_STYLES: Record<Priority, { fg: string; bg: string }> = {
@@ -98,128 +133,218 @@ const COLORS = {
   badgeBg: '#E7F7F3',
   critical: '#E5484D',
   criticalBg: '#FDEBEC',
+  rescuer: '#2563EB',
 };
 
-const COORDINATE_DELTA = 0.01;
+// ---- Map helpers -------------------------------------------------------------
+// MapLibre uses [longitude, latitude] order (the opposite of react-native-maps).
+// The map runs in a WebView (MapLibre GL JS) so this screen works in Expo Go.
+const lngLat = (c: VictimCoordinates): [number, number] => [c.longitude, c.latitude];
 
-// ---- Navigation boundary ---------------------------------------------------
-// Opens Google Maps directly (turn-by-turn navigation to the given
-// coordinates) instead of relying on a generic `geo:` intent, which is what
-// was causing Android's "Open with" chooser (Google Maps, Rapido, Uber, etc.)
-// to appear.
-//
-// IMPORTANT: this takes latitude/longitude as plain arguments on purpose.
-// Today it's called with the mock coordinates below, but once BLE/backend
-// integration lands, the exact same function can be called with the real
-// victim coordinates (e.g. `navigateToCoordinates(victim.lat, victim.lng)`)
-// with no changes needed here.
-function navigateToCoordinates(latitude: number, longitude: number, label?: string): void {
-  const destination = `${latitude},${longitude}`;
+const EMPTY: GeoJSON.FeatureCollection = { type: 'FeatureCollection', features: [] };
 
-  // Universal/app-link URL. On Android, Google Maps is registered to handle
-  // this link directly (no chooser) when installed; it's also the safe web
-  // fallback on any platform when the Google Maps app isn't available.
-  const googleMapsWebUrl = `https://www.google.com/maps/dir/?api=1&destination=${destination}&travelmode=driving`;
+const pointCollection = (c: VictimCoordinates | null): GeoJSON.FeatureCollection =>
+  c
+    ? {
+        type: 'FeatureCollection',
+        features: [{ type: 'Feature', properties: {}, geometry: { type: 'Point', coordinates: lngLat(c) } }],
+      }
+    : EMPTY;
 
-  // Android: Google Maps' own turn-by-turn navigation URI scheme. Only the
-  // Google Maps app registers `google.navigation:`, so opening it never
-  // triggers a generic app chooser the way `geo:` does.
-  const androidGoogleMapsUrl = `google.navigation:q=${destination}`;
+const lineCollection = (a: VictimCoordinates | null, b: VictimCoordinates): GeoJSON.FeatureCollection =>
+  a
+    ? {
+        type: 'FeatureCollection',
+        features: [
+          { type: 'Feature', properties: {}, geometry: { type: 'LineString', coordinates: [lngLat(a), lngLat(b)] } },
+        ],
+      }
+    : EMPTY;
 
-  // iOS: Google Maps' custom URL scheme for directions.
-  const iosGoogleMapsUrl = `comgooglemaps://?daddr=${destination}&directionsmode=driving${
-    label ? `&q=${encodeURIComponent(label)}` : ''
-  }`;
-
-  const primaryUrl =
-    Platform.select({
-      android: androidGoogleMapsUrl,
-      ios: iosGoogleMapsUrl,
-      default: googleMapsWebUrl,
-    }) ?? googleMapsWebUrl;
-
-  Linking.openURL(primaryUrl).catch(() => {
-    // Google Maps app isn't installed (or can't handle this scheme yet) —
-    // fall back to the Google Maps website instead of crashing or letting
-    // the OS fall back to a generic chooser.
-    Linking.openURL(googleMapsWebUrl).catch(() => {
-      Alert.alert(
-        'Unable to open Google Maps',
-        'Google Maps could not be opened. Please check your internet connection or that Google Maps is installed.',
-      );
-    });
-  });
+// The area we need map tiles for: both people plus a margin.
+function areaOfInterest(victim: VictimCoordinates, rescuer: VictimCoordinates | null): Bbox {
+  const pts = rescuer ? [victim, rescuer] : [victim];
+  const lons = pts.map((p) => p.longitude);
+  const lats = pts.map((p) => p.latitude);
+  const pad = 0.02;
+  return [Math.min(...lons) - pad, Math.min(...lats) - pad, Math.max(...lons) + pad, Math.max(...lats) + pad];
 }
+
+const DEFAULT_ZOOM = 15;
 
 export default function MapScreen() {
   const insets = useSafeAreaInsets();
-  const mapRef = useRef<MapView>(null);
+  const mapRef = useRef<OfflineMapRef>(null);
 
   // Later this becomes real data (props, context, or a fetch/subscription).
   // Keeping it in state now means swapping the source later is a one-line change.
-  const [emergencyRequest] = useState<EmergencyRequest>(MOCK_EMERGENCY_REQUEST);
+  const [emergencyRequest, setEmergencyRequest] = useState<EmergencyRequest>(MOCK_EMERGENCY_REQUEST);
 
-  const address =
-    emergencyRequest.address ?? resolveAddressFromCoordinates(emergencyRequest.coordinates);
+  const victim = emergencyRequest.coordinates;
+  const [address, setAddress] = useState<string | null>(emergencyRequest.address);
+  const [rescuer, setRescuer] = useState<VictimCoordinates | null>(null);
+  const [permissionDenied, setPermissionDenied] = useState(false);
+  const [tracking, setTracking] = useState(true);
+  const [lastUpdate, setLastUpdate] = useState(Date.now());
+  const [, setTick] = useState(0);
+  const [packsOpen, setPacksOpen] = useState(false);
 
-  const initialRegion: Region = {
-    latitude: emergencyRequest.coordinates.latitude,
-    longitude: emergencyRequest.coordinates.longitude,
-    latitudeDelta: COORDINATE_DELTA,
-    longitudeDelta: COORDINATE_DELTA,
-  };
+  // ---- Offline map packs -------------------------------------------------
+  const { installed, ready } = useOfflinePacks();
+
+  const selectedPacks = useMemo(
+    () => selectPacks(Object.keys(installed), areaOfInterest(victim, rescuer)),
+    [installed, victim, rescuer],
+  );
+  const victimCovered = selectedPacks.some((p) => pointInBbox(p.bbox, victim.longitude, victim.latitude));
+
+  // Rebuild the style only when the set of packs changes, not every time the
+  // rescuer moves (changing the style reloads the whole map).
+  const styleKey = selectedPacks.map((p) => `${p.id}@${installed[p.id]?.version}`).join('|');
+  const mapStyle = useMemo(
+    () =>
+      buildOfflineStyle(
+        selectedPacks.map((p) => ({ id: p.id, version: installed[p.id]?.version ?? '0', maxZoom: p.maxZoom })),
+      ),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [styleKey],
+  );
+
+  // Map overlay data. Memoised so the WebView only gets updates when a position changes.
+  const routeData = useMemo(() => lineCollection(rescuer, victim), [rescuer, victim]);
+  const rescuerData = useMemo(() => pointCollection(rescuer), [rescuer]);
+  const victimData = useMemo(() => pointCollection(victim), [victim]);
+
+  // Call this whenever a new location packet for the victim arrives (BLE / backend).
+  const onVictimLocationUpdate = useCallback((c: VictimCoordinates) => {
+    setEmergencyRequest((r) => ({ ...r, coordinates: c }));
+    setLastUpdate(Date.now());
+  }, []);
+
+  // Coordinates -> readable address (re-runs when the victim moves).
+  useEffect(() => {
+    let active = true;
+    resolveAddressFromCoordinates(victim).then((a) => active && setAddress(a));
+    return () => {
+      active = false;
+    };
+  }, [victim.latitude, victim.longitude]);
+
+  // Rescuer's own live position.
+  useEffect(() => {
+    let sub: Location.LocationSubscription | undefined;
+    (async () => {
+      const { status } = await Location.requestForegroundPermissionsAsync();
+      if (status !== 'granted') {
+        setPermissionDenied(true);
+        return;
+      }
+      sub = await Location.watchPositionAsync(
+        { accuracy: Location.Accuracy.Balanced, distanceInterval: 10 },
+        (p) => setRescuer({ latitude: p.coords.latitude, longitude: p.coords.longitude }),
+      );
+    })();
+    return () => sub?.remove();
+  }, []);
+
+  // Refresh the "last updated" text.
+  useEffect(() => {
+    const i = setInterval(() => setTick((n) => n + 1), 15000);
+    return () => clearInterval(i);
+  }, []);
+
+  // Show rescuer + victim together.
+  const fitRoute = useCallback(() => {
+    const camera = mapRef.current;
+    if (!camera) return;
+
+    // No rescuer fix yet, or both are at (almost) the same spot: just centre on the victim.
+    if (!rescuer || distanceMeters(rescuer, victim) < 30) {
+      camera.easeTo({ center: lngLat(victim), zoom: DEFAULT_ZOOM, duration: 500 });
+      return;
+    }
+    camera.fitBounds(
+      [
+        Math.min(rescuer.longitude, victim.longitude),
+        Math.min(rescuer.latitude, victim.latitude),
+        Math.max(rescuer.longitude, victim.longitude),
+        Math.max(rescuer.latitude, victim.latitude),
+      ],
+      { padding: { top: 120, right: 60, bottom: 60, left: 60 }, duration: 500 },
+    );
+  }, [rescuer, victim]);
+
+  useEffect(() => {
+    if (tracking) fitRoute();
+  }, [tracking, fitRoute]);
+
+  const distance = rescuer ? distanceMeters(rescuer, victim) : null;
+  const secondsAgo = Math.round((Date.now() - lastUpdate) / 1000);
+  const updatedText = secondsAgo < 30 ? 'Just now' : `${Math.round(secondsAgo / 60) || 1} min ago`;
 
   const handleViewLocation = useCallback(() => {
-    mapRef.current?.animateToRegion(
-      {
-        latitude: emergencyRequest.coordinates.latitude,
-        longitude: emergencyRequest.coordinates.longitude,
-        latitudeDelta: COORDINATE_DELTA,
-        longitudeDelta: COORDINATE_DELTA,
-      },
-      500,
-    );
-  }, [emergencyRequest]);
-
-  const handleNavigate = useCallback(() => {
-    // Uses the victim's actual coordinates — this will keep working unchanged
-    // once `emergencyRequest` is populated from real backend/BLE data. All
-    // the Google-Maps-specific logic lives in `navigateToCoordinates`, which
-    // takes lat/lng as plain arguments so the real coordinates can be passed
-    // straight through once BLE/backend is wired up.
-    const { latitude, longitude } = emergencyRequest.coordinates;
-    navigateToCoordinates(latitude, longitude, address);
-  }, [emergencyRequest, address]);
+    setTracking(false);
+    mapRef.current?.easeTo({ center: lngLat(victim), zoom: DEFAULT_ZOOM, duration: 500 });
+  }, [victim]);
 
   const priorityStyle = PRIORITY_STYLES[emergencyRequest.priority];
 
   return (
     <View style={styles.container}>
-      <MapView
+      <OfflineMap
         ref={mapRef}
         style={styles.map}
-        initialRegion={initialRegion}
-        showsUserLocation
-        showsMyLocationButton={false}
-      >
-        <Marker
-          coordinate={emergencyRequest.coordinates}
-          anchor={{ x: 0.5, y: 0.5 }}
-          title="Emergency Location"
-          description={address}
-        >
-          <View style={styles.markerOuter}>
-            <View style={styles.markerInner}>
-              <Ionicons name="warning" size={16} color={COLORS.white} />
-            </View>
-          </View>
-        </Marker>
-      </MapView>
+        mapStyle={mapStyle}
+        initialCenter={lngLat(victim)}
+        initialZoom={14}
+        maxZoom={18}
+        route={routeData}
+        rescuer={rescuerData}
+        victim={victimData}
+        // Stop auto-following as soon as the rescuer drags or pinches the map.
+        onUserInteraction={() => setTracking(false)}
+      />
 
-      <SafeAreaView style={styles.headerSafeArea} edges={['top']}>
+      <SafeAreaView style={styles.headerSafeArea} edges={['top']} pointerEvents="box-none">
         <View style={styles.header}>
           <Text style={styles.headerTitle}>Emergency Map</Text>
+
+          <TouchableOpacity
+            style={styles.mapsChip}
+            onPress={() => setPacksOpen(true)}
+            activeOpacity={0.85}
+            accessibilityLabel="Manage offline maps"
+          >
+            <Ionicons name="cloud-download-outline" size={16} color={COLORS.navy} />
+            <Text style={styles.mapsChipText}>Offline maps</Text>
+          </TouchableOpacity>
+
+          {__DEV__ && (
+            <TouchableOpacity
+              style={styles.devChip}
+              onPress={() =>
+                onVictimLocationUpdate({
+                  latitude: victim.latitude + 0.0006,
+                  longitude: victim.longitude + 0.0006,
+                })
+              }
+            >
+              <Text style={styles.devChipText}>Simulate victim moving</Text>
+            </TouchableOpacity>
+          )}
         </View>
+
+        {ready && !victimCovered && (
+          <TouchableOpacity style={styles.banner} onPress={() => setPacksOpen(true)} activeOpacity={0.9}>
+            <Ionicons name="warning-outline" size={20} color={COLORS.critical} />
+            <View style={{ flex: 1 }}>
+              <Text style={styles.bannerTitle}>No offline map for this area</Text>
+              <Text style={styles.bannerText}>
+                You can still follow the line, distance and direction. Tap to download a map pack.
+              </Text>
+            </View>
+          </TouchableOpacity>
+        )}
       </SafeAreaView>
 
       <View style={[styles.card, { paddingBottom: 16 + insets.bottom }]}>
@@ -228,7 +353,7 @@ export default function MapScreen() {
             <Text style={styles.emoji}>🚨</Text>
             <Text style={styles.locationTitle}>Emergency Location</Text>
           </View>
-          <Text style={styles.addressText}>{address}</Text>
+          <Text style={styles.addressText}>{address ?? 'Address unavailable offline'}</Text>
           <Text style={styles.coordinatesLabel}>Coordinates</Text>
           <Text style={styles.coordinatesText}>
             {emergencyRequest.coordinates.latitude.toFixed(6)},{' '}
@@ -248,6 +373,17 @@ export default function MapScreen() {
           />
           <InfoRow label="Situation" value={emergencyRequest.situation} />
           <InfoRow
+            label="Distance"
+            value={
+              distance == null || !rescuer
+                ? permissionDenied
+                  ? 'Enable location access'
+                  : 'Locating you...'
+                : `${formatDistance(distance)} ${bearingLabel(rescuer, victim)} · ${formatEta(distance)}`
+            }
+          />
+          <InfoRow label="Last updated" value={updatedText} />
+          <InfoRow
             label="Location"
             value={emergencyRequest.locationAvailable ? 'Available' : 'Unavailable'}
             badgeFg={emergencyRequest.locationAvailable ? COLORS.teal : COLORS.critical}
@@ -256,25 +392,23 @@ export default function MapScreen() {
         </View>
 
         <View style={styles.actionsRow}>
-          <TouchableOpacity
-            style={styles.secondaryButton}
-            onPress={handleViewLocation}
-            activeOpacity={0.85}
-          >
+          <TouchableOpacity style={styles.secondaryButton} onPress={handleViewLocation} activeOpacity={0.85}>
             <Ionicons name="locate-outline" size={18} color={COLORS.navy} />
-            <Text style={styles.secondaryButtonText}>View Location</Text>
+            <Text style={styles.secondaryButtonText}>Locate</Text>
           </TouchableOpacity>
 
           <TouchableOpacity
-            style={styles.primaryButton}
-            onPress={handleNavigate}
+            style={[styles.secondaryButton, tracking && styles.trackActive]}
+            onPress={() => setTracking((v) => !v)}
             activeOpacity={0.85}
           >
-            <Ionicons name="navigate-outline" size={18} color={COLORS.white} />
-            <Text style={styles.primaryButtonText}>Navigate</Text>
+            <Ionicons name={tracking ? 'radio-button-on' : 'git-compare-outline'} size={18} color={COLORS.navy} />
+            <Text style={styles.secondaryButtonText}>{tracking ? 'Tracking' : 'Track'}</Text>
           </TouchableOpacity>
         </View>
       </View>
+
+      <MapPacksSheet visible={packsOpen} onClose={() => setPacksOpen(false)} />
     </View>
   );
 }
@@ -320,6 +454,10 @@ const styles = StyleSheet.create({
     right: 0,
   },
   header: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: 8,
     paddingHorizontal: 16,
     paddingTop: 8,
     paddingBottom: 12,
@@ -333,34 +471,56 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12,
     paddingVertical: 6,
     borderRadius: 12,
+    overflow: 'hidden',
     shadowColor: '#000',
     shadowOffset: { width: 0, height: 2 },
     shadowOpacity: 0.08,
     shadowRadius: 6,
     elevation: 3,
   },
-  markerOuter: {
-    width: 40,
-    height: 40,
-    borderRadius: 20,
-    backgroundColor: 'rgba(229, 72, 77, 0.18)',
+  mapsChip: {
+    flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'center',
-  },
-  markerInner: {
-    width: 28,
-    height: 28,
-    borderRadius: 14,
-    backgroundColor: COLORS.critical,
-    borderWidth: 2,
-    borderColor: COLORS.white,
-    alignItems: 'center',
-    justifyContent: 'center',
+    gap: 6,
+    backgroundColor: COLORS.white,
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+    borderRadius: 12,
     shadowColor: '#000',
     shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.2,
-    shadowRadius: 3,
-    elevation: 4,
+    shadowOpacity: 0.08,
+    shadowRadius: 6,
+    elevation: 3,
+  },
+  mapsChipText: { fontSize: 13, fontWeight: '700', color: COLORS.navy },
+  devChip: {
+    backgroundColor: COLORS.navy,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 12,
+  },
+  devChipText: { color: COLORS.white, fontSize: 11, fontWeight: '700' },
+  banner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    marginHorizontal: 16,
+    padding: 12,
+    borderRadius: 14,
+    backgroundColor: COLORS.white,
+    borderWidth: 1,
+    borderColor: COLORS.criticalBg,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.08,
+    shadowRadius: 6,
+    elevation: 3,
+  },
+  bannerTitle: { fontSize: 14, fontWeight: '700', color: COLORS.navy },
+  bannerText: { fontSize: 12.5, color: COLORS.textSecondary, marginTop: 2, lineHeight: 17 },
+  trackActive: {
+    borderWidth: 2,
+    borderColor: COLORS.teal,
   },
   card: {
     backgroundColor: COLORS.white,
@@ -460,25 +620,5 @@ const styles = StyleSheet.create({
     fontSize: 14,
     fontWeight: '700',
     color: COLORS.navy,
-  },
-  primaryButton: {
-    flex: 1,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 6,
-    backgroundColor: COLORS.teal,
-    borderRadius: 28,
-    paddingVertical: 14,
-    shadowColor: COLORS.teal,
-    shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.25,
-    shadowRadius: 8,
-    elevation: 3,
-  },
-  primaryButtonText: {
-    fontSize: 14,
-    fontWeight: '700',
-    color: COLORS.white,
   },
 });
